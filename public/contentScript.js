@@ -1,37 +1,33 @@
 class CaptureAudio {
   constructor() {
-    this.requestUserPermission();
+    this.audioProcessor = null;
     this.handleEvents();
-  }
-
-  requestUserPermission() {
-    try {
-      navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: false,
-      });
-    } catch (error) {
-      console.error("Get user permission failed:", error);
-    }
   }
 
   handleEvents() {
     chrome.runtime.onMessage.addListener(
       async (request, sender, sendResponse) => {
-        if (["START_CAPTURE", "STOP_CAPTURE"].includes(request.action)) {
-          await navigator.mediaDevices
-            .getUserMedia({
-              audio: true,
-              video: false,
-            })
-            .then((audioStream) => {
+        if (request.action === "START_CAPTURE") {
+          if (!this.audioProcessor) {
+            try {
+              const audioStream = await navigator.mediaDevices.getUserMedia({
+                audio: true,
+                video: false,
+              });
               this.audioProcessor = new AudioProcessor(audioStream);
-              if (request.action === "START_CAPTURE") {
-                this.audioProcessor.startRecording();
-              } else {
-                this.audioProcessor.stopRecording();
-              }
-            });
+            } catch (error) {
+              console.error("Get user permission failed:", error);
+              chrome.runtime.sendMessage({ 
+                transcript: "Error: Microphone access denied. Please allow microphone access." 
+              });
+              return;
+            }
+          }
+          this.audioProcessor.startRecording();
+        } else if (request.action === "STOP_CAPTURE") {
+          if (this.audioProcessor) {
+            this.audioProcessor.stopRecording();
+          }
         }
       }
     );
@@ -51,12 +47,16 @@ class AudioProcessor {
   }
 
   initSpeechRecognition() {
-    const recognition =
-      window.SpeechRecognition || new window.webkitSpeechRecognition() || null;
-    if (!recognition) {
-      alert("Web Speech API not supported");
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      console.error("Web Speech API not supported");
+      chrome.runtime.sendMessage({ 
+        transcript: "Error: Web Speech API not supported in this browser." 
+      });
       return null;
     }
+
+    const recognition = new SpeechRecognition();
 
     recognition.continuous = true;
     recognition.interimResults = true;
@@ -121,10 +121,10 @@ class AudioProcessor {
   }
 
   cleanTranscript(transcript) {
-    return transcript
-      .toLowerCase()
-      .replace(/[^\w\s]/gi, "")
-      .trim();
+    if (!transcript || transcript.trim() === "") {
+      return "";
+    }
+    return transcript.trim();
   }
 
   displayTranscript(transcript) {
