@@ -128,6 +128,9 @@ class AudioProcessor {
   }
 
   displayTranscript(transcript) {
+    // Save to storage so it persists when popup closes
+    chrome.storage.local.set({ transcript });
+    // Also send message for real-time updates when popup is open
     chrome.runtime.sendMessage({ transcript });
   }
 }

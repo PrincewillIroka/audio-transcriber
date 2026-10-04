@@ -15,6 +15,42 @@ function App() {
     return tab;
   };
 
+  // Load transcript from storage on mount
+  useEffect(() => {
+    const loadFromStorage = async () => {
+      const chrome = window.chrome;
+      if (chrome && chrome.storage) {
+        const result = await chrome.storage.local.get(["transcript", "isCapturing"]);
+        if (result.transcript) {
+          setTranscript(result.transcript);
+        }
+        if (result.isCapturing !== undefined) {
+          setIsCapturing(result.isCapturing);
+        }
+      }
+    };
+
+    loadFromStorage();
+  }, []);
+
+  // Listen for storage changes
+  useEffect(() => {
+    const chrome = window.chrome;
+    if (chrome && chrome.storage) {
+      const handleStorageChange = (changes, area) => {
+        if (area === "local" && changes.transcript) {
+          setTranscript(changes.transcript.newValue || "");
+        }
+        if (area === "local" && changes.isCapturing) {
+          setIsCapturing(changes.isCapturing.newValue || false);
+        }
+      };
+
+      chrome.storage.onChanged.addListener(handleStorageChange);
+      return () => chrome.storage.onChanged.removeListener(handleStorageChange);
+    }
+  }, []);
+
   const handleMessages = useCallback(async () => {
     const chrome = window.chrome;
     if (chrome && chrome.runtime) {
@@ -48,16 +84,20 @@ function App() {
       }
 
       setIsCapturing(isCapturing);
+      // Save capturing state to storage
+      chrome.storage.local.set({ isCapturing });
       chrome.tabs.sendMessage(tab.id, {
         action,
-        // data: {
-        //   message: "",
-        // },
       });
     } catch (error) {
       console.error("Capture error:", error);
     }
   }
+
+  const clearTranscript = () => {
+    setTranscript("");
+    chrome.storage.local.remove("transcript");
+  };
 
   return (
     <div className="container">
@@ -82,7 +122,16 @@ function App() {
       </form>
       {transcript && (
         <div className="transcript-display">
-          <span className="transcript-title">Transcript below:</span>
+          <div className="transcript-header">
+            <span className="transcript-title">Transcript:</span>
+            <button
+              type="button"
+              onClick={clearTranscript}
+              className="clear-button"
+            >
+              Clear
+            </button>
+          </div>
           <p className="transcript-text">{transcript}</p>
         </div>
       )}
