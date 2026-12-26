@@ -1,24 +1,132 @@
 /*global chrome*/
 import { useState, useEffect, useRef } from "react";
+import Settings from "./Settings";
 import "./App.css";
+
+const { getTranslations, toLines, withDefaults } = window.AudioTranscriber;
+
+// The in-page panel shows this page in a frame, only for its settings
+const IS_SETTINGS_FRAME = window.self !== window.top;
+
+// The first mode is the default
+const DISPLAY_MODES = [
+  {
+    id: "floating-top",
+    label: "Floating Top",
+    description: "Popup floats over the top of the page",
+  },
+  {
+    id: "floating-side",
+    label: "Floating Side",
+    description: "Overlay panel docked to the right, full height",
+  },
+  {
+    id: "fixed",
+    label: "Fixed",
+    description: "Page shifts to make room for the extension",
+  },
+];
+
+// Fixed mode shows this same app in Chrome's side panel instead of the popup
+const IS_SIDE_PANEL =
+  new URLSearchParams(window.location.search).get("view") === "side-panel";
+const OWN_MODE = IS_SIDE_PANEL ? "fixed" : "floating-top";
+
+const EmptyTranscript = ({ isCapturing }) => (
+  <>
+    <span className="empty-icon">
+      <svg
+        viewBox="0 0 24 24"
+        width="24"
+        height="24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="9" y="2" width="6" height="12" rx="3" />
+        <path d="M5 11a7 7 0 0 0 14 0M12 18v4M8 22h8" />
+      </svg>
+    </span>
+    <span className="empty-title">
+      {isCapturing ? "Listening…" : "No transcript yet"}
+    </span>
+    {!isCapturing && (
+      <span className="empty-hint">Start capturing to begin</span>
+    )}
+  </>
+);
+
+const TranscriptLines = ({ transcript, settings, translations }) => {
+  const { items, error } = getTranslations(settings, translations);
+  return (
+    <>
+      {toLines(transcript, settings).map(({ label, text }, index) => (
+        <div key={index} className="transcript-line">
+          {label ? `${label} ${text}` : text}
+          {items[text] && (
+            <div className="transcript-translation">{items[text]}</div>
+          )}
+        </div>
+      ))}
+      {error && <div className="translation-error">{error}</div>}
+    </>
+  );
+};
 
 function App() {
   const [isCapturing, setIsCapturing] = useState(false);
   const [transcript, setTranscript] = useState("");
-  const [displayMode, setDisplayMode] = useState("fixed");
+  const [translations, setTranslations] = useState(null);
+  const [settings, setSettings] = useState(withDefaults());
+  const [isSettingsOpen, setIsSettingsOpen] = useState(IS_SETTINGS_FRAME);
+  const [displayMode, setDisplayMode] = useState(DISPLAY_MODES[0].id);
   const transcriptRef = useRef(null);
+  const followTextRef = useRef(true);
+  const windowIdRef = useRef(null);
 
-  // Keep the newest text in view
+  // Follow the newest text, unless the user scrolled up to read
   useEffect(() => {
-    transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
-  }, [transcript]);
+    if (followTextRef.current && transcriptRef.current) {
+      transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
+    }
+  }, [transcript, translations, settings, isSettingsOpen]);
+
+  const handleTranscriptScroll = ({ currentTarget: el }) => {
+    followTextRef.current = el.scrollHeight - el.clientHeight - el.scrollTop < 20;
+  };
+
+  // The side panel can also be opened from Chrome's own menu, so make sure the
+  // saved mode matches; otherwise it would stay open when switching modes
+  useEffect(() => {
+    if (IS_SIDE_PANEL) {
+      window.chrome.storage.local.set({ displayMode: "fixed" });
+    }
+  }, []);
+
+  // Looked up early because the side panel must open right after a click
+  useEffect(() => {
+    window.chrome?.windows?.getCurrent().then(({ id }) => {
+      windowIdRef.current = id;
+    });
+  }, []);
 
   // Load transcript from storage on mount
   useEffect(() => {
     const loadFromStorage = async () => {
       const chrome = window.chrome;
       if (chrome && chrome.storage) {
-        const result = await chrome.storage.local.get(["transcript", "isCapturing", "displayMode"]);
+        const result = await chrome.storage.local.get([
+          "transcript",
+          "translations",
+          "settings",
+          "isCapturing",
+          "displayMode",
+        ]);
+        setTranslations(result.translations);
+        setSettings(withDefaults(result.settings));
         if (result.transcript) {
           setTranscript(result.transcript);
         }
@@ -27,19 +135,6 @@ function App() {
         }
         if (result.displayMode) {
           setDisplayMode(result.displayMode);
-          // Notify content script of initial display mode
-          try {
-            const [tab] = await chrome.tabs.query({
-              active: true,
-              currentWindow: true,
-            });
-            chrome.tabs.sendMessage(tab.id, {
-              action: "SET_DISPLAY_MODE",
-              mode: result.displayMode,
-            });
-          } catch (error) {
-            console.error("Failed to set initial display mode:", error);
-          }
         }
       }
     };
@@ -56,11 +151,21 @@ function App() {
         if (area === "local" && changes.transcript) {
           setTranscript(changes.transcript.newValue || "");
         }
+        if (area === "local" && changes.translations) {
+          setTranslations(changes.translations.newValue);
+        }
+        if (area === "local" && changes.settings) {
+          setSettings(withDefaults(changes.settings.newValue));
+        }
         if (area === "local" && changes.isCapturing) {
           setIsCapturing(changes.isCapturing.newValue || false);
         }
         if (area === "local" && changes.displayMode) {
-          setDisplayMode(changes.displayMode.newValue || "fixed");
+          setDisplayMode(changes.displayMode.newValue || DISPLAY_MODES[0].id);
+          // Give the page its full width back when leaving Fixed
+          if (IS_SIDE_PANEL && changes.displayMode.newValue !== "fixed") {
+            window.close();
+          }
         }
       };
 
@@ -131,80 +236,174 @@ function App() {
     chrome.storage.local.remove("transcript");
   };
 
-  const toggleDisplayMode = async (mode) => {
-    setDisplayMode(mode);
-    chrome.storage.local.set({ displayMode: mode });
+  const changeSettings = (changes) => {
+    const newSettings = { ...settings, ...changes };
+    setSettings(newSettings);
+    chrome.storage.local.set({ settings: newSettings });
+  };
 
-    // Send message to content script to apply display mode
+  const changeDisplayMode = async (mode) => {
+    if (mode === displayMode && mode === OWN_MODE) {
+      return;
+    }
     try {
-      const [tab] = await chrome.tabs.query({
-        active: true,
-        currentWindow: true,
-      });
-      chrome.tabs.sendMessage(tab.id, {
-        action: "SET_DISPLAY_MODE",
-        mode,
-      });
+      if (mode === "floating-top" && IS_SIDE_PANEL) {
+        // The background script saves the mode and opens the popup
+        await chrome.runtime.sendMessage({ action: "SWITCH_TO_POPUP" });
+        window.close();
+        return;
+      }
+      // Chrome only allows this directly after a click, so nothing goes before it
+      if (mode === "fixed") {
+        await chrome.sidePanel.open({ windowId: windowIdRef.current });
+      }
+      setDisplayMode(mode);
+      await chrome.storage.local.set({ displayMode: mode });
+      // Every mode has its own UI, so close the one we're leaving
+      if (mode !== OWN_MODE) {
+        window.close();
+      }
     } catch (error) {
-      console.error("Failed to set display mode:", error);
+      console.error("Failed to change display mode:", error);
     }
   };
 
+  const activeMode =
+    DISPLAY_MODES.find(({ id }) => id === displayMode) || DISPLAY_MODES[0];
+
+  if (IS_SETTINGS_FRAME) {
+    return (
+      <div className="container side-panel">
+        <Settings settings={settings} onChange={changeSettings} />
+      </div>
+    );
+  }
+
   return (
-    <div className="container">
-      <h3 className="app-title">Audio Transcriber</h3>
+    <div className={`container ${IS_SIDE_PANEL ? "side-panel" : ""}`}>
       <div className="mode-toggle">
+        {isSettingsOpen ? (
+          <>
+            <button
+              type="button"
+              onClick={() => setIsSettingsOpen(false)}
+              className="back-button"
+              aria-label="Back"
+              title="Back"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="18"
+                height="18"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M19 12H5M12 19l-7-7 7-7" />
+              </svg>
+            </button>
+            <h2 className="settings-title">Settings</h2>
+          </>
+        ) : (
+          <>
+            {DISPLAY_MODES.map(({ id, label, description }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => changeDisplayMode(id)}
+                data-tooltip={description}
+                className={`mode-button ${id === activeMode.id ? "active" : ""}`}
+              >
+                {label}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setIsSettingsOpen(true)}
+              className="settings-button"
+              aria-label="Settings"
+              title="Settings"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="16"
+                height="16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.17V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-2.9-1.17l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 3.09 14H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.17-2.9l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 2.9 1.17l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20.91 10H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              </svg>
+            </button>
+          </>
+        )}
         <button
           type="button"
-          onClick={() => toggleDisplayMode("fixed")}
-          className={`mode-button ${displayMode === "fixed" ? "active" : ""}`}
+          onClick={() => window.close()}
+          className="close-button"
+          aria-label="Close"
         >
-          Fixed
-        </button>
-        <button
-          type="button"
-          onClick={() => toggleDisplayMode("floating")}
-          className={`mode-button ${displayMode === "floating" ? "active" : ""}`}
-        >
-          Floating
+          ×
         </button>
       </div>
-      <p className="mode-description">
-        {displayMode === "fixed"
-          ? "Fixed mode: Page shifts to make room for extension popup"
-          : "Floating mode: Custom overlay panel - full height docked to right"}
-      </p>
-      <form className="capturing-form">
-        <button
-          type="button"
-          onClick={() => handeMediaCapture("start")}
-          disabled={isCapturing}
-          className="button"
-        >
-          Start Capturing
-        </button>
-        <button
-          type="button"
-          onClick={() => handeMediaCapture("stop")}
-          disabled={!isCapturing}
-          className="button"
-        >
-          Stop Capturing
-        </button>
-      </form>
-      <div className="transcript-display">
-        <div className="transcript-header">
-          <span className="transcript-title">Transcript:</span>
-          <button
-            type="button"
-            onClick={clearTranscript}
-            className="clear-button"
-          >
-            Clear
-          </button>
-        </div>
-        <p className="transcript-text" ref={transcriptRef}>{transcript || "No transcript yet. Start capturing to begin."}</p>
-      </div>
+      {isSettingsOpen ? (
+        <Settings settings={settings} onChange={changeSettings} />
+      ) : (
+        <>
+          <form className="capturing-form">
+            <button
+              type="button"
+              onClick={() => handeMediaCapture("start")}
+              disabled={isCapturing}
+              className="button"
+            >
+              Start Capturing
+            </button>
+            <button
+              type="button"
+              onClick={() => handeMediaCapture("stop")}
+              disabled={!isCapturing}
+              className="button"
+            >
+              Stop Capturing
+            </button>
+          </form>
+          <div className="transcript-display">
+            <div className="transcript-header">
+              <span className="transcript-title">Transcript:</span>
+              <button
+                type="button"
+                onClick={clearTranscript}
+                className="clear-button"
+              >
+                Clear
+              </button>
+            </div>
+            <div
+              className={`transcript-text ${transcript ? "" : "empty"}`}
+              ref={transcriptRef}
+              onScroll={handleTranscriptScroll}
+            >
+              {transcript ? (
+                <TranscriptLines
+                  transcript={transcript}
+                  settings={settings}
+                  translations={translations}
+                />
+              ) : (
+                <EmptyTranscript isCapturing={isCapturing} />
+              )}
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

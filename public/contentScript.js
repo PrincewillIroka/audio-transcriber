@@ -1,3 +1,22 @@
+const {
+  PHRASE_BREAK,
+  SESSION_BREAK,
+  getTranslations,
+  toLines,
+  withDefaults,
+} = AudioTranscriber;
+
+// Kept up to date here because recording has to start without waiting
+let settings = withDefaults();
+chrome.storage.local.get("settings", (result) => {
+  settings = withDefaults(result.settings);
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.settings) {
+    settings = withDefaults(changes.settings.newValue);
+  }
+});
+
 // Clear the saved state so the UI never shows a capture that isn't running
 const markCaptureStopped = () =>
   chrome.storage.local.set({ isCapturing: false, capturingTabId: null });
@@ -6,38 +25,96 @@ const markCaptureStopped = () =>
 const releaseMicrophone = (audioStream) =>
   audioStream.getTracks().forEach((track) => track.stop());
 
+const emptyTranscript = (isCapturing) => `
+  <span class="at-float-empty-icon">
+    <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="9" y="2" width="6" height="12" rx="3" />
+      <path d="M5 11a7 7 0 0 0 14 0M12 18v4M8 22h8" />
+    </svg>
+  </span>
+  <span class="at-float-empty-title">${isCapturing ? "Listening…" : "No transcript yet"}</span>
+  ${isCapturing ? "" : '<span class="at-float-empty-hint">Start capturing to begin</span>'}
+`;
+
+// The in-page panel for Floating Side, the only mode that draws in the page.
+// Floating Top is the toolbar popup and Fixed is Chrome's own side panel.
+// There is one per page, shown or hidden as modes change.
 class FloatingUI {
-  constructor() {
+  constructor({ onClose, onModeChange }) {
+    this.onClose = onClose;
+    this.onModeChange = onModeChange;
     this.uiElement = null;
     this.styleElement = null;
     this.isCapturing = false;
     this.transcript = "";
+    this.translations = null;
+    this.isSettingsOpen = false;
     this.audioProcessor = null;
     this.init();
   }
 
   init() {
     this.loadState();
-    this.createUI();
     this.handleEvents();
   }
 
+  show() {
+    this.createUI();
+  }
+
+  // Redraw, but never bring back a panel that is hidden
+  // or reload the settings while they're in use
+  refresh() {
+    if (this.uiElement && !this.isSettingsOpen) {
+      this.createUI();
+    }
+  }
+
   loadState() {
-    chrome.storage.local.get(["isCapturing", "transcript"], (result) => {
+    chrome.storage.local.get(["isCapturing", "transcript", "translations"], (result) => {
       if (result.isCapturing !== undefined) {
         this.isCapturing = result.isCapturing;
       }
       if (result.transcript) {
         this.transcript = result.transcript;
       }
-      // Storage loads after the first render, so refresh the panel
-      if (this.uiElement) {
-        this.createUI();
-      }
+      this.translations = result.translations;
+      this.refresh();
     });
   }
 
   createUI() {
+    const modeButton = (mode, label, description) =>
+      `<button class="at-float-mode-btn ${mode === "floating-side" ? "active" : ""}" data-mode="${mode}" data-tooltip="${description}">${label}</button>`;
+
+    const tabs = `
+        ${modeButton("floating-top", "Floating Top", "Popup floats over the top of the page")}
+        ${modeButton("floating-side", "Floating Side", "Overlay panel docked to the right, full height")}
+        ${modeButton("fixed", "Fixed", "Page shifts to make room for the extension")}
+        <button class="at-float-settings-btn" aria-label="Settings" title="Settings">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.17V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-2.9-1.17l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 3.09 14H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.17-2.9l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 2.9 1.17l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20.91 10H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+    `;
+
+    const settingsHeader = `
+        <button class="at-float-back-btn" aria-label="Back" title="Back">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M19 12H5M12 19l-7-7 7-7" />
+          </svg>
+        </button>
+        <h2 class="at-float-settings-title">Settings</h2>
+    `;
+
+    // Follow the newest text, unless the user scrolled up to read
+    const oldText = this.uiElement?.querySelector(".at-float-transcript-text");
+    const oldScrollTop = oldText?.scrollTop;
+    const followText =
+      !oldText ||
+      oldText.scrollHeight - oldText.clientHeight - oldScrollTop < 20;
+
     // Remove existing UI if any
     if (this.uiElement) {
       this.uiElement.remove();
@@ -47,20 +124,22 @@ class FloatingUI {
     this.uiElement = document.createElement("div");
     this.uiElement.id = "audio-transcriber-floating-ui";
     this.uiElement.innerHTML = `
-      <div class="at-float-header">
-        <h3>Audio Transcriber</h3>
-        <button class="at-float-close-btn" title="Hide">×</button>
+      <div class="at-float-modes">
+        ${this.isSettingsOpen ? settingsHeader : tabs}
+        <button class="at-float-close-btn" aria-label="Close">×</button>
       </div>
-      <div class="at-float-controls">
-        <button class="at-float-btn at-float-start-btn" ${this.isCapturing ? "disabled" : ""}>Start Capturing</button>
-        <button class="at-float-btn at-float-stop-btn" ${!this.isCapturing ? "disabled" : ""}>Stop Capturing</button>
-      </div>
-      <div class="at-float-transcript">
-        <div class="at-float-transcript-header">
-          <span>Transcript:</span>
-          <button class="at-float-clear-btn">Clear</button>
+      <div class="at-float-content">
+        <div class="at-float-controls">
+          <button class="at-float-btn at-float-start-btn" ${this.isCapturing ? "disabled" : ""}>Start Capturing</button>
+          <button class="at-float-btn at-float-stop-btn" ${!this.isCapturing ? "disabled" : ""}>Stop Capturing</button>
         </div>
-        <div class="at-float-transcript-text">${this.transcript || "No transcript yet. Start capturing to begin."}</div>
+        <div class="at-float-transcript">
+          <div class="at-float-transcript-header">
+            <span>Transcript:</span>
+            <button class="at-float-clear-btn">Clear</button>
+          </div>
+          <div class="at-float-transcript-text ${this.transcript ? "" : "empty"}">${this.transcript ? "" : emptyTranscript(this.isCapturing)}</div>
+        </div>
       </div>
     `;
 
@@ -69,8 +148,20 @@ class FloatingUI {
 
     // Add event listeners
     this.uiElement.querySelector(".at-float-close-btn").addEventListener("click", () => {
-      this.uiElement.style.display = "none";
+      this.onClose();
     });
+
+    this.uiElement.querySelectorAll(".at-float-mode-btn").forEach((button) => {
+      button.addEventListener("click", () => this.onModeChange(button.dataset.mode));
+    });
+
+    // Only one of these is shown at a time
+    this.uiElement
+      .querySelector(".at-float-settings-btn, .at-float-back-btn")
+      .addEventListener("click", () => {
+        this.isSettingsOpen = !this.isSettingsOpen;
+        this.createUI();
+      });
 
     this.uiElement.querySelector(".at-float-start-btn").addEventListener("click", () => {
       this.startCapture();
@@ -84,11 +175,47 @@ class FloatingUI {
       this.clearTranscript();
     });
 
+    const newText = this.uiElement.querySelector(".at-float-transcript-text");
+    if (this.transcript) {
+      this.renderTranscript(newText);
+    }
+    if (this.isSettingsOpen) {
+      this.showSettings();
+    }
+
     document.body.appendChild(this.uiElement);
 
-    // Keep the newest text in view
-    const transcriptBox = this.uiElement.querySelector(".at-float-transcript");
-    transcriptBox.scrollTop = transcriptBox.scrollHeight;
+    newText.scrollTop = followText ? newText.scrollHeight : oldScrollTop;
+  }
+
+  renderTranscript(container) {
+    const addLine = (className, text) => {
+      const line = document.createElement("div");
+      line.className = className;
+      line.textContent = text;
+      container.appendChild(line);
+    };
+    const { items, error } = getTranslations(settings, this.translations);
+    toLines(this.transcript, settings).forEach(({ label, text }) => {
+      addLine("at-float-line", label ? `${label} ${text}` : text);
+      if (items[text]) {
+        addLine("at-float-translation", items[text]);
+      }
+    });
+    if (error) {
+      addLine("at-float-translation-error", error);
+    }
+  }
+
+  // The settings are an extension page, because Chrome only lets the extension
+  // itself (not the website) download a language for it
+  showSettings() {
+    const frame = document.createElement("iframe");
+    frame.className = "at-float-settings";
+    frame.title = "Audio Transcriber settings";
+    frame.allow = "translator";
+    frame.src = chrome.runtime.getURL("index.html");
+    this.uiElement.querySelector(".at-float-content").replaceChildren(frame);
   }
 
   injectStyles() {
@@ -109,38 +236,149 @@ class FloatingUI {
         border-radius: 0;
         box-shadow: -4px 0 20px rgba(0, 0, 0, 0.15);
         z-index: 10000;
-        padding: 20px 15px;
+        padding: 0 15px 15px;
         font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
         box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
         overflow-y: auto;
       }
 
-      .at-float-header {
+      .at-float-modes {
+        position: relative;
         display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 15px;
+        flex-shrink: 0;
+        margin: 0 -15px 15px;
+        border-bottom: 1px solid #e5e7eb;
       }
 
-      .at-float-header h3 {
+      .at-float-mode-btn {
+        flex: 1;
+        background: none;
+        color: #6b7280;
+        border: none;
+        border-bottom: 2px solid transparent;
+        margin-bottom: -1px;
+        padding: 12px 4px;
+        cursor: pointer;
+        font-size: 13px;
+      }
+
+      .at-float-mode-btn:hover {
+        color: #1f2937;
+      }
+
+      .at-float-mode-btn.active {
+        color: #1f2937;
+        font-weight: 600;
+        border-bottom-color: #1f2937;
+      }
+
+      .at-float-mode-btn::after {
+        content: attr(data-tooltip);
+        position: absolute;
+        top: calc(100% + 6px);
+        left: 15px;
+        right: 15px;
+        z-index: 1;
+        padding: 6px 8px;
+        border-radius: 5px;
+        background: #374151;
+        color: white;
+        font-size: 12px;
+        font-weight: 400;
+        text-align: center;
+        opacity: 0;
+        pointer-events: none;
+      }
+
+      .at-float-mode-btn:hover::after,
+      .at-float-mode-btn:focus-visible::after {
+        opacity: 1;
+        transition: opacity 0.15s 0.3s;
+      }
+
+      .at-float-settings-btn {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 32px;
+        background: none;
+        border: none;
+        padding: 0;
+        cursor: pointer;
+        color: #6b7280;
+      }
+
+      .at-float-settings-btn:hover,
+      .at-float-back-btn:hover {
+        color: #1f2937;
+      }
+
+      .at-float-back-btn {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 44px;
+        background: none;
+        border: none;
+        padding: 0;
+        cursor: pointer;
+        color: #6b7280;
+      }
+
+      /* Same height as the tabs, so the row doesn't jump */
+      .at-float-settings-title {
+        flex: 1;
         margin: 0;
-        font-size: 18px;
+        font-size: 15px;
+        font-weight: 600;
+        line-height: 40px;
+        color: #1f2937;
+      }
+
+      .at-float-content {
+        display: flex;
+        flex-direction: column;
+        flex: 1 1 auto;
+        min-height: 0;
+      }
+
+      .at-float-settings {
+        flex: 1 1 0;
+        margin: 0 -15px;
+        border: none;
+      }
+
+      .at-float-line + .at-float-line,
+      .at-float-translation + .at-float-line {
+        margin-top: 4px;
+      }
+
+      .at-float-translation {
+        font-size: 13px;
+        color: #2563eb;
+      }
+
+      .at-float-translation-error {
+        margin-top: 8px;
+        font-size: 12px;
+        color: #b91c1c;
       }
 
       .at-float-close-btn {
+        width: 36px;
         background: none;
         border: none;
-        font-size: 24px;
+        padding: 0;
+        font-size: 22px;
+        line-height: 1;
         cursor: pointer;
         color: #6b7280;
-        padding: 0;
-        width: 24px;
-        height: 24px;
-        line-height: 1;
       }
 
       .at-float-close-btn:hover {
-        color: #374151;
+        color: #1f2937;
       }
 
       .at-float-controls {
@@ -169,9 +407,11 @@ class FloatingUI {
         background: #f0f0f0;
         border-radius: 5px;
         padding: 10px;
-        min-height: 200px;
-        max-height: 400px;
-        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        flex: 1 1 0;
+        min-height: 150px;
+        box-sizing: border-box;
       }
 
       .at-float-transcript-header {
@@ -206,6 +446,47 @@ class FloatingUI {
         color: #000000;
         line-height: 1.5;
         white-space: pre-line;
+        overflow-wrap: anywhere;
+        flex: 1 1 0;
+        min-height: 0;
+        overflow-y: auto;
+      }
+
+      .at-float-transcript-text.empty {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+      }
+
+      .at-float-empty-icon {
+        display: flex;
+        padding: 12px;
+        margin-bottom: 10px;
+        border-radius: 50%;
+        background: #e5e7eb;
+        color: #6b7280;
+      }
+
+      .at-float-empty-title {
+        font-weight: 600;
+        color: #374151;
+      }
+
+      .at-float-empty-hint {
+        font-size: 12px;
+        color: #6b7280;
+      }
+
+      /* Styled so the scrollbar stays visible when macOS would hide it */
+      .at-float-transcript-text::-webkit-scrollbar {
+        width: 8px;
+      }
+
+      .at-float-transcript-text::-webkit-scrollbar-thumb {
+        background: #9ca3af;
+        border-radius: 4px;
       }
     `;
 
@@ -233,7 +514,7 @@ class FloatingUI {
     this.isCapturing = true;
     // The background script saves the state along with this tab's id
     chrome.runtime.sendMessage({ action: "CAPTURE_STARTED" });
-    this.createUI();
+    this.refresh();
   }
 
   stopCapture() {
@@ -242,33 +523,26 @@ class FloatingUI {
     }
     this.isCapturing = false;
     markCaptureStopped();
-    this.createUI();
+    this.refresh();
   }
 
   clearTranscript() {
     this.transcript = "";
     chrome.storage.local.remove("transcript");
-    this.createUI();
-  }
-
-  updateTranscript(text) {
-    this.transcript = text;
-    chrome.storage.local.set({ transcript: text });
-    const transcriptText = this.uiElement?.querySelector(".at-float-transcript-text");
-    if (transcriptText) {
-      transcriptText.textContent = text;
-    }
+    this.refresh();
   }
 
   // Shown in the panel only, so errors never overwrite the saved transcript
   showError(message) {
     const transcriptText = this.uiElement?.querySelector(".at-float-transcript-text");
     if (transcriptText) {
+      transcriptText.classList.remove("empty");
       transcriptText.textContent = message;
     }
   }
 
   hide() {
+    this.isSettingsOpen = false;
     if (this.uiElement) {
       this.uiElement.remove();
       this.uiElement = null;
@@ -280,28 +554,18 @@ class FloatingUI {
   }
 
   handleEvents() {
-    chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-      if (request.transcript) {
-        this.updateTranscript(request.transcript);
-      }
-      if (request.action === "TOGGLE_FLOATING_UI") {
-        if (this.uiElement) {
-          if (this.uiElement.style.display === "none") {
-            this.uiElement.style.display = "block";
-          } else {
-            this.uiElement.style.display = "none";
-          }
-        } else {
-          this.createUI();
-        }
-      }
-    });
-
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area === "local") {
+        if (changes.translations) {
+          this.translations = changes.translations.newValue;
+          this.refresh();
+        }
+        if (changes.settings) {
+          this.refresh();
+        }
         if (changes.transcript) {
           this.transcript = changes.transcript.newValue || "";
-          this.createUI();
+          this.refresh();
         }
         if (changes.isCapturing) {
           this.isCapturing = changes.isCapturing.newValue || false;
@@ -309,7 +573,7 @@ class FloatingUI {
           if (!this.isCapturing && this.audioProcessor) {
             this.audioProcessor.stopRecording();
           }
-          this.createUI();
+          this.refresh();
         }
       }
     });
@@ -318,73 +582,58 @@ class FloatingUI {
 
 class PageLayoutManager {
   constructor() {
-    this.displayMode = "fixed";
-    this.styleElement = null;
-    this.floatingUI = null;
+    this.displayMode = "floating-top";
+    this.floatingUI = new FloatingUI({
+      onClose: () => this.floatingUI.hide(),
+      onModeChange: (mode) => this.changeMode(mode),
+    });
     this.init();
   }
 
   init() {
-    this.loadDisplayMode();
+    chrome.storage.local.get(["displayMode"], (result) => {
+      this.applyDisplayMode(result.displayMode);
+    });
     this.handleEvents();
   }
 
-  loadDisplayMode() {
-    chrome.storage.local.get(["displayMode"], (result) => {
-      if (result.displayMode) {
-        this.displayMode = result.displayMode;
-        this.applyDisplayMode();
-      }
-    });
+  applyDisplayMode(mode) {
+    this.displayMode = mode;
+    if (mode === "floating-side") {
+      this.floatingUI.show();
+    } else {
+      this.floatingUI.hide();
+    }
   }
 
-  applyDisplayMode() {
-    // Remove existing page layout styles
-    if (this.styleElement) {
-      this.styleElement.remove();
-      this.styleElement = null;
-    }
-
-    // Hide floating UI if exists
-    if (this.floatingUI) {
+  changeMode(mode) {
+    if (mode !== "floating-side") {
       this.floatingUI.hide();
-      this.floatingUI = null;
     }
-
-    if (this.displayMode === "fixed") {
-      // Fixed mode: shift page content to make room for popup
-      this.styleElement = document.createElement("style");
-      this.styleElement.id = "audio-transcriber-page-styles";
-      this.styleElement.textContent = `
-        html {
-          width: calc(100vw - 400px) !important;
-          max-width: calc(100vw - 400px) !important;
-        }
-        body {
-          width: calc(100vw - 400px) !important;
-          max-width: calc(100vw - 400px) !important;
-          margin-right: 400px !important;
-        }
-      `;
-      document.head.appendChild(this.styleElement);
-    } else if (this.displayMode === "floating") {
-      // Floating mode: show custom UI that overlays the page
-      this.floatingUI = new FloatingUI();
+    if (mode === "floating-top") {
+      // The background script saves the mode and opens the popup
+      chrome.runtime.sendMessage({ action: "SWITCH_TO_POPUP" });
+    } else if (mode === "fixed") {
+      // Only the background script can open Chrome's side panel
+      chrome.runtime.sendMessage({ action: "SWITCH_TO_SIDE_PANEL" });
     }
   }
 
   handleEvents() {
-    chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-      if (request.action === "SET_DISPLAY_MODE") {
-        this.displayMode = request.mode;
-        this.applyDisplayMode();
+    // Sent when the toolbar icon is clicked in Floating Side mode
+    chrome.runtime.onMessage.addListener((request) => {
+      if (request.action === "TOGGLE_FLOATING_UI" && this.displayMode === "floating-side") {
+        if (this.floatingUI.uiElement) {
+          this.floatingUI.hide();
+        } else {
+          this.floatingUI.show();
+        }
       }
     });
 
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area === "local" && changes.displayMode) {
-        this.displayMode = changes.displayMode.newValue || "fixed";
-        this.applyDisplayMode();
+        this.applyDisplayMode(changes.displayMode.newValue);
       }
     });
   }
@@ -394,23 +643,20 @@ class CaptureAudio {
   constructor() {
     this.audioProcessor = null;
     this.pageLayoutManager = new PageLayoutManager();
-    this.displayMode = "fixed";
-    this.loadDisplayMode();
     this.handleEvents();
   }
 
-  loadDisplayMode() {
-    chrome.storage.local.get(["displayMode"], (result) => {
-      if (result.displayMode) {
-        this.displayMode = result.displayMode;
-      }
-    });
+  shutDown() {
+    const { floatingUI } = this.pageLayoutManager;
+    floatingUI.hide();
+    floatingUI.audioProcessor?.stopRecording();
+    this.audioProcessor?.stopRecording();
   }
 
   handleEvents() {
     chrome.runtime.onMessage.addListener(
       async (request, sender, sendResponse) => {
-        // Handle capture events from popup (works in both modes)
+        // Handle capture events from popup (Floating Top mode)
         if (request.action === "START_CAPTURE") {
           let audioStream;
           try {
@@ -445,9 +691,6 @@ class CaptureAudio {
     );
 
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === "local" && changes.displayMode) {
-        this.displayMode = changes.displayMode.newValue || "fixed";
-      }
       // Capture may have been stopped from the floating panel or another tab
       if (
         area === "local" &&
@@ -462,7 +705,16 @@ class CaptureAudio {
 }
 
 //Run class constructor
-new CaptureAudio();
+const captureAudio = new CaptureAudio();
+
+// Reloading or updating the extension cuts this script off from it, which would
+// leave behind a panel that no longer responds, so clean up when that happens
+const connectionCheck = setInterval(() => {
+  if (!chrome.runtime?.id) {
+    clearInterval(connectionCheck);
+    captureAudio.shutDown();
+  }
+}, 1000);
 
 // If this tab was capturing before a reload, that capture is gone
 chrome.runtime.sendMessage({ action: "PAGE_LOADED" });
@@ -515,15 +767,14 @@ class AudioProcessor {
 
     recognition.continuous = true;
     recognition.interimResults = true;
-    recognition.lang = "en-US";
-
     recognition.onresult = (event) => {
       this.resultCount = event.results.length;
       const transcript = Array.from(event.results)
         .slice(this.clearedResultCount)
         .map((result) => result[0])
-        .map((result) => result.transcript)
-        .join("");
+        .map((result) => result.transcript.trim())
+        .filter(Boolean)
+        .join(PHRASE_BREAK);
 
       this.processTranscript(transcript);
     };
@@ -558,6 +809,7 @@ class AudioProcessor {
     }
 
     try {
+      this.speechRecognition.lang = settings.spokenLanguage;
       this.speechRecognition.start();
       this.startMediaRecorder();
     } catch (error) {
@@ -630,10 +882,10 @@ class AudioProcessor {
     if (!transcript || this.previousTranscript === null) {
       return;
     }
-    // Save to storage so it persists, with each session on its own line
+    // Save to storage so it persists, with a break between sessions
     chrome.storage.local.set({
       transcript: this.previousTranscript
-        ? `${this.previousTranscript}\n${transcript}`
+        ? `${this.previousTranscript}${SESSION_BREAK}${transcript}`
         : transcript,
     });
   }

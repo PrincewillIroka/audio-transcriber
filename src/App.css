@@ -2,57 +2,127 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 20px 15px;
+  padding: 0 15px 15px;
   width: 100%;
   max-width: 100%;
   background-color: #ffffff;
-  min-height: 100vh;
+  /* Constant popup height, so only the transcript scrolls */
+  height: 480px;
   box-sizing: border-box;
 }
 
-h3 {
-  margin: 0;
-}
-
-.app-title {
-  text-align: center;
-  margin-bottom: 15px;
+.container.side-panel {
+  height: 100vh;
 }
 
 .mode-toggle {
+  position: relative;
   display: flex;
-  gap: 10px;
-  margin-bottom: 10px;
-  width: 100%;
-  justify-content: center;
+  flex-shrink: 0;
+  align-self: stretch;
+  margin: 0 -15px 15px;
+  border-bottom: 1px solid #e5e7eb;
 }
 
 .mode-button {
-  background-color: #e5e7eb;
-  color: #374151;
+  flex: 1;
+  background: none;
+  color: #6b7280;
   border: none;
-  padding: 0.5rem 1rem;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  padding: 12px 4px;
   cursor: pointer;
-  border-radius: 5px;
-  font-size: 14px;
-  transition: all 0.2s;
+  font-size: 13px;
 }
 
 .mode-button:hover {
-  background-color: #d1d5db;
+  color: #1f2937;
 }
 
 .mode-button.active {
-  background-color: #1f2937;
-  color: white;
+  color: #1f2937;
+  font-weight: 600;
+  border-bottom-color: #1f2937;
 }
 
-.mode-description {
+/* Description shown under the tabs while hovering */
+.mode-button::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 15px;
+  right: 15px;
+  z-index: 1;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background-color: #374151;
+  color: white;
   font-size: 12px;
-  color: #6b7280;
+  font-weight: 400;
   text-align: center;
-  margin-bottom: 15px;
-  padding: 0 10px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.mode-button:hover::after,
+.mode-button:focus-visible::after {
+  opacity: 1;
+  transition: opacity 0.15s 0.3s;
+}
+
+.settings-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  color: #6b7280;
+}
+
+.settings-button:hover,
+.back-button:hover {
+  color: #1f2937;
+}
+
+.back-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  color: #6b7280;
+}
+
+/* Same height as the tabs, so the row doesn't jump */
+.settings-title {
+  flex: 1;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 40px;
+  color: #1f2937;
+}
+
+.close-button {
+  width: 36px;
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+  color: #6b7280;
+}
+
+.close-button:hover {
+  color: #1f2937;
 }
 
 .capturing-form {
@@ -84,8 +154,8 @@ h3 {
   align-items: center;
   padding: 10px;
   width: 100%;
-  flex: 1;
-  min-height: 200px;
+  flex: 1 1 0;
+  min-height: 150px;
   background-color: #f0f0f0;
   border-radius: 5px;
   box-sizing: border-box;
@@ -128,8 +198,134 @@ h3 {
   color: #000000;
   font-weight: 400;
   width: 100%;
-  max-height: 300px;
+  margin: 0;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-wrap: anywhere;
   text-align: center;
   white-space: pre-line;
   overflow-y: auto;
+}
+
+.transcript-text.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.5;
+}
+
+.empty-icon {
+  display: flex;
+  padding: 12px;
+  margin-bottom: 10px;
+  border-radius: 50%;
+  background-color: #e5e7eb;
+  color: #6b7280;
+}
+
+.empty-title {
+  font-weight: 600;
+  color: #374151;
+}
+
+.empty-hint {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.transcript-line + .transcript-line {
+  margin-top: 4px;
+}
+
+.transcript-translation {
+  font-size: 13px;
+  color: #2563eb;
+}
+
+.translation-error {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #b91c1c;
+}
+
+.settings {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  padding-top: 5px;
+  overflow-y: auto;
+}
+
+.setting-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 15px;
+}
+
+.setting-label {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  color: #1f2937;
+}
+
+.setting-hint {
+  margin: 0;
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.setting-select {
+  max-width: 180px;
+  padding: 6px 8px;
+  border: 1px solid #d1d5db;
+  border-radius: 5px;
+  background-color: #ffffff;
+  font-size: 13px;
+}
+
+.switch {
+  appearance: none;
+  flex-shrink: 0;
+  position: relative;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  border-radius: 10px;
+  background-color: #d1d5db;
+  cursor: pointer;
+  transition: background-color 0.2s;
+}
+
+.switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background-color: #ffffff;
+  transition: transform 0.2s;
+}
+
+.switch:checked {
+  background-color: #1f2937;
+}
+
+.switch:checked::before {
+  transform: translateX(16px);
+}
+
+/* Styled so the scrollbar stays visible when macOS would hide it */
+.transcript-text::-webkit-scrollbar {
+  width: 8px;
+}
+
+.transcript-text::-webkit-scrollbar-thumb {
+  background-color: #9ca3af;
+  border-radius: 4px;
 }
