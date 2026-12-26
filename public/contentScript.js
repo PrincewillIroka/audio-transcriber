@@ -1,8 +1,11 @@
 const {
   PHRASE_BREAK,
+  SPEAKER_BREAK,
   SESSION_BREAK,
+  countWords,
   createClickGuard,
   getTranslations,
+  joinResults,
   toLines,
   withDefaults,
 } = AudioTranscriber;
@@ -25,6 +28,34 @@ const markCaptureStopped = (captureError = null) =>
     capturingTabId: null,
     captureError,
   });
+
+// Calls onChange with how many seconds ago a different person started speaking.
+// Stops by itself when the microphone is released.
+const listenForSpeakers = async (audioStream, onChange) => {
+  try {
+    const [track] = audioStream.getAudioTracks();
+    const { readable } = new MediaStreamTrackProcessor({ track });
+    const reader = readable.getReader();
+    let detect = null;
+    for (;;) {
+      const { done, value: audio } = await reader.read();
+      if (done) {
+        return;
+      }
+      detect ??= createSpeakerDetector(audio.sampleRate, onChange);
+      const samples = new Float32Array(audio.numberOfFrames);
+      audio.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
+      audio.close();
+      detect(samples);
+    }
+  } catch (error) {
+    // Transcribing works without this
+    console.warn("Can't notice speaker changes:", error);
+  }
+};
+
+// Words appear a moment after they're said
+const WORD_DELAY = 400;
 
 // Speech recognition errors that restarting can't fix
 const FATAL_SPEECH_ERRORS = {
@@ -792,6 +823,9 @@ class AudioProcessor {
     this.lastHeardAt = 0;
     this.resultCount = 0;
     this.clearedResultCount = 0;
+    this.results = [];
+    this.wordCounts = []; // { time, count } as words come in
+    this.speakerChanges = []; // word counts where the speaker changed
 
     // After a clear, drop earlier sessions and everything heard so far
     chrome.storage.onChanged.addListener((changes, area) => {
@@ -839,14 +873,12 @@ class AudioProcessor {
       this.lastHeardAt = Date.now();
       this.waitForSilence();
       this.resultCount = event.results.length;
-      const transcript = Array.from(event.results)
-        .slice(this.clearedResultCount)
-        .map((result) => result[0])
-        .map((result) => result.transcript.trim())
-        .filter(Boolean)
-        .join(PHRASE_BREAK);
-
-      this.processTranscript(transcript);
+      this.results = Array.from(event.results, ([result]) => result.transcript);
+      this.wordCounts.push({
+        time: Date.now(),
+        count: countWords(this.results, settings.spokenLanguage),
+      });
+      this.updateTranscript();
     };
 
     recognition.onerror = (event) => {
@@ -893,11 +925,42 @@ class AudioProcessor {
     }
 
     this.isRecording = true;
+    listenForSpeakers(audioStream, (secondsAgo) =>
+      this.handleSpeakerChange(secondsAgo)
+    );
     this.failedRestarts = 0;
     this.lastHeardAt = Date.now();
     this.waitForSilence();
     this.loadPreviousTranscript(SESSION_BREAK);
     return true;
+  }
+
+  updateTranscript() {
+    this.processTranscript(
+      joinResults(
+        this.results,
+        this.speakerChanges,
+        settings.spokenLanguage,
+        this.clearedResultCount
+      )
+    );
+  }
+
+  // Start a new line at the word where the new voice came in
+  handleSpeakerChange(secondsAgo) {
+    if (!this.isRecording) {
+      return;
+    }
+    const changedAt = Date.now() - secondsAgo * 1000 + WORD_DELAY;
+    const heardBefore = this.wordCounts.filter(({ time }) => time <= changedAt);
+    const count = heardBefore.at(-1)?.count ?? 0;
+    if (count) {
+      this.speakerChanges.push(count);
+    } else if (this.previousBreak === PHRASE_BREAK) {
+      // Nothing heard yet since listening restarted
+      this.previousBreak = SPEAKER_BREAK;
+    }
+    this.updateTranscript();
   }
 
   // Stop capturing once nothing has been said for the time chosen in Settings
@@ -971,6 +1034,9 @@ class AudioProcessor {
     this.previousTranscript = null;
     this.resultCount = 0;
     this.clearedResultCount = 0;
+    this.results = [];
+    this.wordCounts = [];
+    this.speakerChanges = [];
     chrome.storage.local.get("transcript", ({ transcript }) => {
       this.previousTranscript = transcript || "";
     });

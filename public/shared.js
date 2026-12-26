@@ -53,8 +53,10 @@ globalThis.AudioTranscriber = (() => {
     Object.values(getLanguagePair(settings)).join(">");
 
   // The saved transcript has one phrase per line, and a blank line between
-  // capture sessions
+  // capture sessions. A line that starts with a line separator character is a
+  // new speaker.
   const PHRASE_BREAK = "\n";
+  const SPEAKER_BREAK = "\n\u2028";
   const SESSION_BREAK = "\n\n";
 
   const toPhrases = (text) =>
@@ -89,7 +91,7 @@ globalThis.AudioTranscriber = (() => {
   // so ordinary sentences like "a good plan b" are left alone.
   const findQuestions = (text) => {
     const letters = [...text.matchAll(OPTION_LETTER)].map((match) => {
-      const startsPhrase = match[1] === "" || match[1] === PHRASE_BREAK;
+      const startsPhrase = ["", PHRASE_BREAK, "\u2028"].includes(match[1]);
       return {
         letter: match[3].toUpperCase(),
         isCapital: match[3] !== match[3].toLowerCase(),
@@ -164,11 +166,64 @@ globalThis.AudioTranscriber = (() => {
       if (examMode) {
         return toExamLines(session);
       }
-      const phrases = toPhrases(session);
-      return (translate || !phrases.length ? phrases : [phrases.join(" ")]).map(
-        (text) => ({ text })
-      );
+      return session.split(SPEAKER_BREAK).flatMap((turn) => {
+        const phrases = toPhrases(turn);
+        return (
+          translate || !phrases.length ? phrases : [phrases.join(" ")]
+        ).map((text) => ({ text }));
+      });
     });
+
+  const getWords = (text, language) =>
+    [...new Intl.Segmenter(language, { granularity: "word" }).segment(text)].filter(
+      ({ isWordLike }) => isWordLike
+    );
+
+  const countWords = (results, language) =>
+    results.reduce((sum, text) => sum + getWords(text, language).length, 0);
+
+  // Joins speech recognition results into phrases. speakerChanges are the number
+  // of words heard before each change of speaker, and skip is how many results
+  // to leave out.
+  const joinResults = (results, speakerChanges, language, skip = 0) => {
+    let wordCount = 0;
+    const ends = results.map((text) => (wordCount += countWords([text], language)));
+    // Results usually end where someone stops talking, and the word count is a
+    // little approximate, so prefer the end of a result that's very close
+    const changes = new Set(
+      speakerChanges.map(
+        (change) =>
+          [0, ...ends.slice(0, -1)]
+            .filter((end) => Math.abs(end - change) <= 2)
+            .sort((a, b) => Math.abs(a - change) - Math.abs(b - change))[0] ??
+          change
+      )
+    );
+
+    const pieces = []; // [separator, text]
+    results.forEach((text, index) => {
+      if (index < skip) {
+        return;
+      }
+      const start = index ? ends[index - 1] : 0;
+      const cuts = getWords(text, language)
+        .map(({ index: position }, word) => ({ position, word: start + word }))
+        .slice(1)
+        .filter(({ word }) => changes.has(word))
+        .map(({ position }) => position);
+      [0, ...cuts].forEach((from, piece) => {
+        const isNewSpeaker = piece > 0 || changes.has(start);
+        pieces.push([
+          isNewSpeaker ? SPEAKER_BREAK : PHRASE_BREAK,
+          text.slice(from, cuts[piece]).trim(),
+        ]);
+      });
+    });
+    return pieces
+      .filter(([, text]) => text)
+      .map(([separator, text], index) => (index ? separator : "") + text)
+      .join("");
+  };
 
   // Start and Stop are the same button, so a double-click would undo itself.
   // Returns a function that says whether a click should count.
@@ -193,7 +248,10 @@ globalThis.AudioTranscriber = (() => {
     LANGUAGES,
     SILENCE_MINUTES,
     PHRASE_BREAK,
+    SPEAKER_BREAK,
     SESSION_BREAK,
+    countWords,
+    joinResults,
     withDefaults,
     getLanguagePair,
     getPairKey,
