@@ -5,8 +5,7 @@
   "version": "1.0",
   "description": "An extension that records audio and transcribes it to text.",
   "action": {
-    "default_title": "Audio Transcriber",
-    "default_popup": "index.html"
+    "default_title": "Audio Transcriber"
   },
   "background": {
     "service_worker": "background.js"

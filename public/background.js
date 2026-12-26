@@ -22,9 +22,12 @@ chrome.runtime.onInstalled.addListener(resetCaptureState);
 // - Fixed: toggles Chrome's side panel, which really narrows the page
 const POPUP_PAGE = "index.html";
 
-const applyDisplayMode = async (mode) => {
-  const usesPopup = mode !== "floating-side" && mode !== "fixed";
-  await chrome.action.setPopup({ popup: usesPopup ? POPUP_PAGE : "" });
+const applyDisplayMode = async (
+  mode = AudioTranscriber.DEFAULT_DISPLAY_MODE
+) => {
+  await chrome.action.setPopup({
+    popup: mode === "floating-top" ? POPUP_PAGE : "",
+  });
   await chrome.sidePanel.setPanelBehavior({
     openPanelOnActionClick: mode === "fixed",
   });
@@ -81,6 +84,7 @@ chrome.runtime.onMessage.addListener((request, sender) => {
     chrome.storage.local.set({
       isCapturing: true,
       capturingTabId: sender.tab.id,
+      captureError: null,
     });
   } else if (request.action === "LANGUAGE_READY") {
     queueTranslation(true);

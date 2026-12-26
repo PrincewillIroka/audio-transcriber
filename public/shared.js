@@ -1,11 +1,17 @@
 // Used by the popup, the in-page panel and the background script
 globalThis.AudioTranscriber = (() => {
+  const DEFAULT_DISPLAY_MODE = "fixed";
+
   const DEFAULT_SETTINGS = {
-    examMode: false,
+    examMode: true,
     translate: false,
     spokenLanguage: "en-US",
     targetLanguage: "es",
+    silenceMinutes: 15,
   };
+
+  // 0 means never stop because of silence
+  const SILENCE_MINUTES = [1, 2, 5, 15, 30, 0];
 
   // speech: code for speech recognition, translate: code for Chrome's translator
   const LANGUAGES = [
@@ -164,18 +170,34 @@ globalThis.AudioTranscriber = (() => {
       );
     });
 
+  // Start and Stop are the same button, so a double-click would undo itself.
+  // Returns a function that says whether a click should count.
+  const createClickGuard = () => {
+    let lastClickAt = 0;
+    return () => {
+      if (Date.now() - lastClickAt < 500) {
+        return false;
+      }
+      lastClickAt = Date.now();
+      return true;
+    };
+  };
+
   const getTranslations = (settings, saved) =>
     settings.translate && saved?.pair === getPairKey(settings)
       ? saved
       : { items: {} };
 
   return {
+    DEFAULT_DISPLAY_MODE,
     LANGUAGES,
+    SILENCE_MINUTES,
     PHRASE_BREAK,
     SESSION_BREAK,
     withDefaults,
     getLanguagePair,
     getPairKey,
+    createClickGuard,
     getTranslations,
     toLines,
   };

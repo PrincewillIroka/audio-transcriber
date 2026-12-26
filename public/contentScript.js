@@ -1,6 +1,7 @@
 const {
   PHRASE_BREAK,
   SESSION_BREAK,
+  createClickGuard,
   getTranslations,
   toLines,
   withDefaults,
@@ -18,18 +19,39 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 // Clear the saved state so the UI never shows a capture that isn't running
-const markCaptureStopped = () =>
-  chrome.storage.local.set({ isCapturing: false, capturingTabId: null });
+const markCaptureStopped = (captureError = null) =>
+  chrome.storage.local.set({
+    isCapturing: false,
+    capturingTabId: null,
+    captureError,
+  });
+
+// Speech recognition errors that restarting can't fix
+const FATAL_SPEECH_ERRORS = {
+  "not-allowed": "Capturing stopped: microphone access is blocked.",
+  "service-not-allowed": "Capturing stopped: speech recognition is blocked.",
+  "audio-capture": "Capturing stopped: no microphone was found.",
+  "language-not-supported":
+    "Capturing stopped: the spoken language isn't supported.",
+};
+const MAX_FAILED_RESTARTS = 6;
 
 // Turn the microphone off, which also clears Chrome's recording indicator
 const releaseMicrophone = (audioStream) =>
   audioStream.getTracks().forEach((track) => track.stop());
 
+const MICROPHONE_ICON = `
+  <rect x="9" y="2" width="6" height="12" rx="3" />
+  <path d="M5 11a7 7 0 0 0 14 0M12 18v4M8 22h8" />
+`;
+const STOP_ICON = `
+  <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" />
+`;
+
 const emptyTranscript = (isCapturing) => `
   <span class="at-float-empty-icon">
     <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <rect x="9" y="2" width="6" height="12" rx="3" />
-      <path d="M5 11a7 7 0 0 0 14 0M12 18v4M8 22h8" />
+      ${MICROPHONE_ICON}
     </svg>
   </span>
   <span class="at-float-empty-title">${isCapturing ? "Listening…" : "No transcript yet"}</span>
@@ -48,7 +70,9 @@ class FloatingUI {
     this.isCapturing = false;
     this.transcript = "";
     this.translations = null;
+    this.captureError = null;
     this.isSettingsOpen = false;
+    this.isNewClick = createClickGuard();
     this.audioProcessor = null;
     this.init();
   }
@@ -65,13 +89,20 @@ class FloatingUI {
   // Redraw, but never bring back a panel that is hidden
   // or reload the settings while they're in use
   refresh() {
-    if (this.uiElement && !this.isSettingsOpen) {
-      this.createUI();
+    if (!this.uiElement || this.isSettingsOpen) {
+      return;
     }
+    // Redrawing replaces the buttons, so a click in progress would be lost
+    if (this.uiElement.matches(":active")) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = setTimeout(() => this.refresh(), 100);
+      return;
+    }
+    this.createUI();
   }
 
   loadState() {
-    chrome.storage.local.get(["isCapturing", "transcript", "translations"], (result) => {
+    chrome.storage.local.get(["isCapturing", "transcript", "translations", "captureError"], (result) => {
       if (result.isCapturing !== undefined) {
         this.isCapturing = result.isCapturing;
       }
@@ -79,6 +110,7 @@ class FloatingUI {
         this.transcript = result.transcript;
       }
       this.translations = result.translations;
+      this.captureError = result.captureError;
       this.refresh();
     });
   }
@@ -130,8 +162,12 @@ class FloatingUI {
       </div>
       <div class="at-float-content">
         <div class="at-float-controls">
-          <button class="at-float-btn at-float-start-btn" ${this.isCapturing ? "disabled" : ""}>Start Capturing</button>
-          <button class="at-float-btn at-float-stop-btn" ${!this.isCapturing ? "disabled" : ""}>Stop Capturing</button>
+          <button class="at-float-capture-btn ${this.isCapturing ? "capturing" : ""}">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              ${this.isCapturing ? STOP_ICON : MICROPHONE_ICON}
+            </svg>
+            ${this.isCapturing ? "Stop Capturing" : "Start Capturing"}
+          </button>
         </div>
         <div class="at-float-transcript">
           <div class="at-float-transcript-header">
@@ -163,12 +199,15 @@ class FloatingUI {
         this.createUI();
       });
 
-    this.uiElement.querySelector(".at-float-start-btn").addEventListener("click", () => {
-      this.startCapture();
-    });
-
-    this.uiElement.querySelector(".at-float-stop-btn").addEventListener("click", () => {
-      this.stopCapture();
+    this.uiElement.querySelector(".at-float-capture-btn").addEventListener("click", () => {
+      if (!this.isNewClick()) {
+        return;
+      }
+      if (this.isCapturing) {
+        this.stopCapture();
+      } else {
+        this.startCapture();
+      }
     });
 
     this.uiElement.querySelector(".at-float-clear-btn").addEventListener("click", () => {
@@ -178,6 +217,12 @@ class FloatingUI {
     const newText = this.uiElement.querySelector(".at-float-transcript-text");
     if (this.transcript) {
       this.renderTranscript(newText);
+    }
+    if (this.captureError) {
+      const errorLine = document.createElement("div");
+      errorLine.className = "at-float-capture-error";
+      errorLine.textContent = this.captureError;
+      newText.before(errorLine);
     }
     if (this.isSettingsOpen) {
       this.showSettings();
@@ -360,6 +405,7 @@ class FloatingUI {
         color: #2563eb;
       }
 
+      .at-float-capture-error,
       .at-float-translation-error {
         margin-top: 8px;
         font-size: 12px;
@@ -382,13 +428,15 @@ class FloatingUI {
       }
 
       .at-float-controls {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 10px;
         margin-bottom: 15px;
       }
 
-      .at-float-btn {
+      .at-float-capture-btn {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        width: 100%;
         background: #1f2937;
         color: white;
         border: none;
@@ -398,9 +446,16 @@ class FloatingUI {
         font-size: 14px;
       }
 
-      .at-float-btn:disabled {
-        opacity: 0.5;
-        cursor: not-allowed;
+      .at-float-capture-btn:hover {
+        background: #374151;
+      }
+
+      .at-float-capture-btn.capturing {
+        background: #dc2626;
+      }
+
+      .at-float-capture-btn.capturing:hover {
+        background: #b91c1c;
       }
 
       .at-float-transcript {
@@ -428,8 +483,8 @@ class FloatingUI {
       }
 
       .at-float-clear-btn {
-        background: #ef4444;
-        color: white;
+        background: none;
+        color: #6b7280;
         border: none;
         padding: 4px 12px;
         cursor: pointer;
@@ -438,7 +493,8 @@ class FloatingUI {
       }
 
       .at-float-clear-btn:hover {
-        background: #dc2626;
+        background: #e5e7eb;
+        color: #1f2937;
       }
 
       .at-float-transcript-text {
@@ -558,6 +614,10 @@ class FloatingUI {
       if (area === "local") {
         if (changes.translations) {
           this.translations = changes.translations.newValue;
+          this.refresh();
+        }
+        if (changes.captureError) {
+          this.captureError = changes.captureError.newValue;
           this.refresh();
         }
         if (changes.settings) {
@@ -722,11 +782,14 @@ chrome.runtime.sendMessage({ action: "PAGE_LOADED" });
 class AudioProcessor {
   constructor() {
     this.audioStream = null;
-    this.mediaRecorder = null;
-    this.audioChunks = [];
     this.isRecording = false;
     this.speechRecognition = null;
-    this.previousTranscript = null; // text from earlier sessions, null until loaded
+    this.previousTranscript = null; // text saved so far, null until loaded
+    this.previousBreak = SESSION_BREAK;
+    this.restartTimer = null;
+    this.failedRestarts = 0;
+    this.silenceTimer = null;
+    this.lastHeardAt = 0;
     this.resultCount = 0;
     this.clearedResultCount = 0;
 
@@ -739,6 +802,10 @@ class AudioProcessor {
       ) {
         this.previousTranscript = "";
         this.clearedResultCount = this.resultCount;
+      }
+      // A new silence limit applies right away
+      if (area === "local" && changes.settings) {
+        this.waitForSilence();
       }
     });
 
@@ -768,6 +835,9 @@ class AudioProcessor {
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.onresult = (event) => {
+      this.hasResults = true;
+      this.lastHeardAt = Date.now();
+      this.waitForSilence();
       this.resultCount = event.results.length;
       const transcript = Array.from(event.results)
         .slice(this.clearedResultCount)
@@ -780,11 +850,15 @@ class AudioProcessor {
     };
 
     recognition.onerror = (event) => {
-      console.error("Speech recognition error:", event.error);
+      // Silence is normal, and Chrome reports it as an error
+      if (event.error !== "no-speech") {
+        console.error("Speech recognition error:", event.error);
+        this.lastError = event.error;
+      }
     };
 
-    // Chrome also ends recognition by itself, e.g. after silence or an error
-    recognition.onend = () => this.handleUnexpectedStop();
+    // Chrome also ends recognition by itself, e.g. after silence
+    recognition.onend = () => this.keepListening();
 
     return recognition;
   }
@@ -809,9 +883,7 @@ class AudioProcessor {
     }
 
     try {
-      this.speechRecognition.lang = settings.spokenLanguage;
-      this.speechRecognition.start();
-      this.startMediaRecorder();
+      this.startListening();
     } catch (error) {
       console.error("Failed to start recording:", error);
       this.speechRecognition.stop();
@@ -821,12 +893,81 @@ class AudioProcessor {
     }
 
     this.isRecording = true;
-    this.loadPreviousTranscript();
+    this.failedRestarts = 0;
+    this.lastHeardAt = Date.now();
+    this.waitForSilence();
+    this.loadPreviousTranscript(SESSION_BREAK);
     return true;
   }
 
-  // New sessions add to the saved transcript instead of replacing it
-  loadPreviousTranscript() {
+  // Stop capturing once nothing has been said for the time chosen in Settings
+  waitForSilence() {
+    clearTimeout(this.silenceTimer);
+    const minutes = settings.silenceMinutes;
+    if (!this.isRecording || !minutes) {
+      return;
+    }
+    const stopAt = this.lastHeardAt + minutes * 60 * 1000;
+    this.silenceTimer = setTimeout(() => {
+      this.giveUp(
+        `Capturing stopped after ${minutes} ${minutes === 1 ? "minute" : "minutes"} of silence.`
+      );
+    }, stopAt - Date.now());
+  }
+
+  startListening() {
+    this.lastError = null;
+    this.hasResults = false;
+    this.listeningSince = Date.now();
+    this.speechRecognition.lang = settings.spokenLanguage;
+    this.speechRecognition.start();
+  }
+
+  // Capturing goes on until the user or the silence limit stops it, so listen again whenever Chrome
+  // ends recognition, unless something is really wrong
+  keepListening() {
+    if (!this.isRecording) {
+      return;
+    }
+    if (FATAL_SPEECH_ERRORS[this.lastError]) {
+      this.giveUp(FATAL_SPEECH_ERRORS[this.lastError]);
+      return;
+    }
+
+    const endedAtOnce = Date.now() - this.listeningSince < 1000;
+    const hasFailed = !this.hasResults && (this.lastError || endedAtOnce);
+    this.failedRestarts = hasFailed ? this.failedRestarts + 1 : 0;
+    if (this.failedRestarts > MAX_FAILED_RESTARTS) {
+      this.giveUp(
+        this.lastError === "network"
+          ? "Capturing stopped: speech recognition needs an internet connection."
+          : "Capturing stopped: speech recognition keeps failing. Try starting again."
+      );
+      return;
+    }
+
+    // Wait longer after each failure: 0.5s, 1s, 2s, 4s...
+    const delay = hasFailed ? 250 * 2 ** this.failedRestarts : 0;
+    this.restartTimer = setTimeout(() => {
+      try {
+        this.startListening();
+        this.loadPreviousTranscript(PHRASE_BREAK);
+      } catch (error) {
+        console.error("Failed to restart listening:", error);
+        this.keepListening();
+      }
+    }, delay);
+  }
+
+  giveUp(message) {
+    this.stopRecording();
+    markCaptureStopped(message);
+  }
+
+  // Recognition starts from nothing each time, so add to the saved transcript
+  // instead of replacing it
+  loadPreviousTranscript(previousBreak) {
+    this.previousBreak = previousBreak;
     this.previousTranscript = null;
     this.resultCount = 0;
     this.clearedResultCount = 0;
@@ -835,32 +976,15 @@ class AudioProcessor {
     });
   }
 
-  startMediaRecorder() {
-    this.mediaRecorder = new MediaRecorder(this.audioStream, {
-      mimeType: "audio/webm",
-    });
-    this.audioChunks = [];
-
-    this.mediaRecorder.ondataavailable = (event) => {
-      if (event.data.size > 0) {
-        this.audioChunks.push(event.data);
-        // this.transcribeAudioChunk(event.data);
-      }
-    };
-
-    this.mediaRecorder.start();
-  }
-
   stopRecording() {
     if (!this.isRecording) {
       return;
     }
     // Cleared first so recognition's onend knows this stop was intended
     this.isRecording = false;
+    clearTimeout(this.restartTimer);
+    clearTimeout(this.silenceTimer);
     this.speechRecognition.stop();
-    if (this.mediaRecorder.state !== "inactive") {
-      this.mediaRecorder.stop();
-    }
     releaseMicrophone(this.audioStream);
   }
 
@@ -878,14 +1002,14 @@ class AudioProcessor {
   }
 
   displayTranscript(transcript) {
-    // Every result repeats the whole session, so skipping one loses nothing
+    // Every result repeats the earlier ones, so skipping one loses nothing
     if (!transcript || this.previousTranscript === null) {
       return;
     }
-    // Save to storage so it persists, with a break between sessions
+    // Save to storage so it persists
     chrome.storage.local.set({
       transcript: this.previousTranscript
-        ? `${this.previousTranscript}${SESSION_BREAK}${transcript}`
+        ? `${this.previousTranscript}${this.previousBreak}${transcript}`
         : transcript,
     });
   }

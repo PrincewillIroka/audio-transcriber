@@ -126,10 +126,6 @@
 }
 
 .capturing-form {
-  background-color: #ffffff;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
   margin-bottom: 15px;
   width: 100%;
 }
@@ -143,9 +139,25 @@
   border-radius: 5px;
 }
 
-.button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+.button:hover {
+  background-color: #374151;
+}
+
+.capture-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  font-size: 14px;
+}
+
+.capture-button.capturing {
+  background-color: #dc2626;
+}
+
+.capture-button.capturing:hover {
+  background-color: #b91c1c;
 }
 
 .transcript-display {
@@ -178,8 +190,8 @@
 }
 
 .clear-button {
-  background-color: #ef4444;
-  color: white;
+  background: none;
+  color: #6b7280;
   border: none;
   padding: 4px 12px;
   cursor: pointer;
@@ -190,7 +202,8 @@
 }
 
 .clear-button:hover {
-  background-color: #dc2626;
+  background-color: #e5e7eb;
+  color: #1f2937;
 }
 
 .transcript-text {
@@ -243,6 +256,7 @@
   color: #2563eb;
 }
 
+.capture-error,
 .translation-error {
   margin-top: 8px;
   font-size: 12px;

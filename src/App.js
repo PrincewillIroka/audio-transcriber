@@ -3,12 +3,19 @@ import { useState, useEffect, useRef } from "react";
 import Settings from "./Settings";
 import "./App.css";
 
-const { getTranslations, toLines, withDefaults } = window.AudioTranscriber;
+const {
+  DEFAULT_DISPLAY_MODE,
+  createClickGuard,
+  getTranslations,
+  toLines,
+  withDefaults,
+} = window.AudioTranscriber;
+
+const isNewClick = createClickGuard();
 
 // The in-page panel shows this page in a frame, only for its settings
 const IS_SETTINGS_FRAME = window.self !== window.top;
 
-// The first mode is the default
 const DISPLAY_MODES = [
   {
     id: "floating-top",
@@ -80,9 +87,10 @@ function App() {
   const [isCapturing, setIsCapturing] = useState(false);
   const [transcript, setTranscript] = useState("");
   const [translations, setTranslations] = useState(null);
+  const [captureError, setCaptureError] = useState(null);
   const [settings, setSettings] = useState(withDefaults());
   const [isSettingsOpen, setIsSettingsOpen] = useState(IS_SETTINGS_FRAME);
-  const [displayMode, setDisplayMode] = useState(DISPLAY_MODES[0].id);
+  const [displayMode, setDisplayMode] = useState(OWN_MODE);
   const transcriptRef = useRef(null);
   const followTextRef = useRef(true);
   const windowIdRef = useRef(null);
@@ -121,11 +129,13 @@ function App() {
         const result = await chrome.storage.local.get([
           "transcript",
           "translations",
+          "captureError",
           "settings",
           "isCapturing",
           "displayMode",
         ]);
         setTranslations(result.translations);
+        setCaptureError(result.captureError);
         setSettings(withDefaults(result.settings));
         if (result.transcript) {
           setTranscript(result.transcript);
@@ -154,6 +164,9 @@ function App() {
         if (area === "local" && changes.translations) {
           setTranslations(changes.translations.newValue);
         }
+        if (area === "local" && changes.captureError) {
+          setCaptureError(changes.captureError.newValue);
+        }
         if (area === "local" && changes.settings) {
           setSettings(withDefaults(changes.settings.newValue));
         }
@@ -161,7 +174,7 @@ function App() {
           setIsCapturing(changes.isCapturing.newValue || false);
         }
         if (area === "local" && changes.displayMode) {
-          setDisplayMode(changes.displayMode.newValue || DISPLAY_MODES[0].id);
+          setDisplayMode(changes.displayMode.newValue || DEFAULT_DISPLAY_MODE);
           // Give the page its full width back when leaving Fixed
           if (IS_SIDE_PANEL && changes.displayMode.newValue !== "fixed") {
             window.close();
@@ -214,6 +227,7 @@ function App() {
       await chrome.storage.local.set({
         isCapturing,
         capturingTabId: isCapturing ? tab.id : null,
+        captureError: null,
       });
 
       // Send message to content script to start/stop capture
@@ -268,9 +282,6 @@ function App() {
     }
   };
 
-  const activeMode =
-    DISPLAY_MODES.find(({ id }) => id === displayMode) || DISPLAY_MODES[0];
-
   if (IS_SETTINGS_FRAME) {
     return (
       <div className="container side-panel">
@@ -315,7 +326,7 @@ function App() {
                 type="button"
                 onClick={() => changeDisplayMode(id)}
                 data-tooltip={description}
-                className={`mode-button ${id === activeMode.id ? "active" : ""}`}
+                className={`mode-button ${id === displayMode ? "active" : ""}`}
               >
                 {label}
               </button>
@@ -360,19 +371,32 @@ function App() {
           <form className="capturing-form">
             <button
               type="button"
-              onClick={() => handeMediaCapture("start")}
-              disabled={isCapturing}
-              className="button"
+              onClick={() =>
+                isNewClick() && handeMediaCapture(isCapturing ? "stop" : "start")
+              }
+              className={`button capture-button ${isCapturing ? "capturing" : ""}`}
             >
-              Start Capturing
-            </button>
-            <button
-              type="button"
-              onClick={() => handeMediaCapture("stop")}
-              disabled={!isCapturing}
-              className="button"
-            >
-              Stop Capturing
+              <svg
+                viewBox="0 0 24 24"
+                width="16"
+                height="16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                {isCapturing ? (
+                  <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" />
+                ) : (
+                  <>
+                    <rect x="9" y="2" width="6" height="12" rx="3" />
+                    <path d="M5 11a7 7 0 0 0 14 0M12 18v4M8 22h8" />
+                  </>
+                )}
+              </svg>
+              {isCapturing ? "Stop Capturing" : "Start Capturing"}
             </button>
           </form>
           <div className="transcript-display">
@@ -386,6 +410,9 @@ function App() {
                 Clear
               </button>
             </div>
+            {captureError && (
+              <div className="capture-error">{captureError}</div>
+            )}
             <div
               className={`transcript-text ${transcript ? "" : "empty"}`}
               ref={transcriptRef}

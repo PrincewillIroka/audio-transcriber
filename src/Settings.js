@@ -1,7 +1,17 @@
 /*global chrome*/
 import { useState, useEffect } from "react";
 
-const { LANGUAGES, getLanguagePair } = window.AudioTranscriber;
+const { LANGUAGES, SILENCE_MINUTES, getLanguagePair } = window.AudioTranscriber;
+
+const languageOptions = (codeKey) =>
+  LANGUAGES.map((language) => ({ value: language[codeKey], name: language.name }));
+
+const SPOKEN_LANGUAGES = languageOptions("speech");
+const TARGET_LANGUAGES = languageOptions("translate");
+const SILENCE_OPTIONS = SILENCE_MINUTES.map((minutes) => ({
+  value: minutes,
+  name: minutes ? `${minutes} ${minutes === 1 ? "minute" : "minutes"}` : "Never",
+}));
 
 const Toggle = ({ label, hint, checked, onChange }) => (
   <label className="setting-row">
@@ -19,17 +29,20 @@ const Toggle = ({ label, hint, checked, onChange }) => (
   </label>
 );
 
-const LanguageSelect = ({ label, value, valueKey, onChange }) => (
+const Select = ({ label, hint, value, options, onChange }) => (
   <label className="setting-row">
-    <span className="setting-label">{label}</span>
+    <span>
+      <span className="setting-label">{label}</span>
+      {hint && <span className="setting-hint">{hint}</span>}
+    </span>
     <select
       className="setting-select"
       value={value}
       onChange={(event) => onChange(event.target.value)}
     >
-      {LANGUAGES.map((language) => (
-        <option key={language[valueKey]} value={language[valueKey]}>
-          {language.name}
+      {options.map((option) => (
+        <option key={option.value} value={option.value}>
+          {option.name}
         </option>
       ))}
     </select>
@@ -106,10 +119,17 @@ function Settings({ settings, onChange }) {
         checked={settings.examMode}
         onChange={(examMode) => onChange({ examMode })}
       />
-      <LanguageSelect
+      <Select
+        label="Stop capturing"
+        hint="After this much silence"
+        value={settings.silenceMinutes}
+        options={SILENCE_OPTIONS}
+        onChange={(value) => onChange({ silenceMinutes: Number(value) })}
+      />
+      <Select
         label="Spoken language"
         value={settings.spokenLanguage}
-        valueKey="speech"
+        options={SPOKEN_LANGUAGES}
         onChange={(spokenLanguage) => onChange({ spokenLanguage })}
       />
       <p className="setting-hint">
@@ -123,10 +143,10 @@ function Settings({ settings, onChange }) {
       />
       {translate && (
         <>
-          <LanguageSelect
+          <Select
             label="Translate to"
             value={settings.targetLanguage}
-            valueKey="translate"
+            options={TARGET_LANGUAGES}
             onChange={(value) => onChange({ targetLanguage: value })}
           />
           <p className="setting-hint" role="status">
