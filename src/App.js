@@ -1,11 +1,17 @@
 /*global chrome*/
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import "./App.css";
 
 function App() {
   const [isCapturing, setIsCapturing] = useState(false);
   const [transcript, setTranscript] = useState("");
   const [displayMode, setDisplayMode] = useState("fixed");
+  const transcriptRef = useRef(null);
+
+  // Keep the newest text in view
+  useEffect(() => {
+    transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
+  }, [transcript]);
 
   // Load transcript from storage on mount
   useEffect(() => {
@@ -197,7 +203,7 @@ function App() {
             Clear
           </button>
         </div>
-        <p className="transcript-text">{transcript || "No transcript yet. Start capturing to begin."}</p>
+        <p className="transcript-text" ref={transcriptRef}>{transcript || "No transcript yet. Start capturing to begin."}</p>
       </div>
     </div>
   );

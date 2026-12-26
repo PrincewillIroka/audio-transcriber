@@ -2,6 +2,10 @@
 const markCaptureStopped = () =>
   chrome.storage.local.set({ isCapturing: false, capturingTabId: null });
 
+// Turn the microphone off, which also clears Chrome's recording indicator
+const releaseMicrophone = (audioStream) =>
+  audioStream.getTracks().forEach((track) => track.stop());
+
 class FloatingUI {
   constructor() {
     this.uiElement = null;
@@ -81,6 +85,10 @@ class FloatingUI {
     });
 
     document.body.appendChild(this.uiElement);
+
+    // Keep the newest text in view
+    const transcriptBox = this.uiElement.querySelector(".at-float-transcript");
+    transcriptBox.scrollTop = transcriptBox.scrollHeight;
   }
 
   injectStyles() {
@@ -197,6 +205,7 @@ class FloatingUI {
         font-size: 14px;
         color: #000000;
         line-height: 1.5;
+        white-space: pre-line;
       }
     `;
 
@@ -204,20 +213,21 @@ class FloatingUI {
   }
 
   async startCapture() {
-    if (!this.audioProcessor) {
-      try {
-        const audioStream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: false,
-        });
-        this.audioProcessor = new AudioProcessor(audioStream);
-      } catch (error) {
-        console.error("Get user permission failed:", error);
-        this.updateTranscript("Error: Microphone access denied. Please allow microphone access.");
-        return;
-      }
+    let audioStream;
+    try {
+      audioStream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: false,
+      });
+    } catch (error) {
+      console.error("Get user permission failed:", error);
+      this.showError("Error: Microphone access denied. Please allow microphone access.");
+      return;
     }
-    if (!this.audioProcessor.startRecording()) {
+    if (!this.audioProcessor) {
+      this.audioProcessor = new AudioProcessor();
+    }
+    if (!this.audioProcessor.startRecording(audioStream)) {
       return;
     }
     this.isCapturing = true;
@@ -247,6 +257,14 @@ class FloatingUI {
     const transcriptText = this.uiElement?.querySelector(".at-float-transcript-text");
     if (transcriptText) {
       transcriptText.textContent = text;
+    }
+  }
+
+  // Shown in the panel only, so errors never overwrite the saved transcript
+  showError(message) {
+    const transcriptText = this.uiElement?.querySelector(".at-float-transcript-text");
+    if (transcriptText) {
+      transcriptText.textContent = message;
     }
   }
 
@@ -394,26 +412,29 @@ class CaptureAudio {
       async (request, sender, sendResponse) => {
         // Handle capture events from popup (works in both modes)
         if (request.action === "START_CAPTURE") {
+          let audioStream;
+          try {
+            audioStream = await navigator.mediaDevices.getUserMedia({
+              audio: true,
+              video: false,
+            });
+          } catch (error) {
+            console.error("Get user permission failed:", error);
+            chrome.runtime.sendMessage({
+              transcript: "Error: Microphone access denied. Please allow microphone access."
+            });
+            markCaptureStopped();
+            return;
+          }
           if (!this.audioProcessor) {
-            try {
-              const audioStream = await navigator.mediaDevices.getUserMedia({
-                audio: true,
-                video: false,
-              });
-              this.audioProcessor = new AudioProcessor(audioStream);
-            } catch (error) {
-              console.error("Get user permission failed:", error);
-              chrome.runtime.sendMessage({
-                transcript: "Error: Microphone access denied. Please allow microphone access."
-              });
-              markCaptureStopped();
-              return;
-            }
+            this.audioProcessor = new AudioProcessor();
           }
           // The user may have pressed Stop while the permission prompt was open
           const { isCapturing } = await chrome.storage.local.get("isCapturing");
           if (isCapturing) {
-            this.audioProcessor.startRecording();
+            this.audioProcessor.startRecording(audioStream);
+          } else {
+            releaseMicrophone(audioStream);
           }
         } else if (request.action === "STOP_CAPTURE") {
           if (this.audioProcessor) {
@@ -447,12 +468,27 @@ new CaptureAudio();
 chrome.runtime.sendMessage({ action: "PAGE_LOADED" });
 
 class AudioProcessor {
-  constructor(audioStream) {
-    this.audioStream = audioStream;
+  constructor() {
+    this.audioStream = null;
     this.mediaRecorder = null;
     this.audioChunks = [];
     this.isRecording = false;
     this.speechRecognition = null;
+    this.previousTranscript = null; // text from earlier sessions, null until loaded
+    this.resultCount = 0;
+    this.clearedResultCount = 0;
+
+    // After a clear, drop earlier sessions and everything heard so far
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (
+        area === "local" &&
+        changes.transcript &&
+        changes.transcript.newValue === undefined
+      ) {
+        this.previousTranscript = "";
+        this.clearedResultCount = this.resultCount;
+      }
+    });
 
     // Leaving the page ends the capture
     window.addEventListener("pagehide", () => this.handleUnexpectedStop());
@@ -469,7 +505,9 @@ class AudioProcessor {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
       console.error("Web Speech API not supported");
-      chrome.storage.local.set({ transcript: "Error: Web Speech API not supported in this browser." });
+      chrome.runtime.sendMessage({
+        transcript: "Error: Web Speech API not supported in this browser."
+      });
       return null;
     }
 
@@ -480,7 +518,9 @@ class AudioProcessor {
     recognition.lang = "en-US";
 
     recognition.onresult = (event) => {
+      this.resultCount = event.results.length;
       const transcript = Array.from(event.results)
+        .slice(this.clearedResultCount)
         .map((result) => result[0])
         .map((result) => result.transcript)
         .join("");
@@ -498,13 +538,21 @@ class AudioProcessor {
     return recognition;
   }
 
-  // Returns whether recording actually started
-  startRecording() {
+  // Takes ownership of the stream and releases it when recording stops.
+  // Returns whether recording is running.
+  startRecording(audioStream) {
+    if (this.isRecording) {
+      releaseMicrophone(audioStream);
+      return true;
+    }
+    this.audioStream = audioStream;
+
     if (!this.speechRecognition) {
       this.speechRecognition = this.initSpeechRecognition();
     }
 
     if (!this.speechRecognition) {
+      releaseMicrophone(audioStream);
       markCaptureStopped();
       return false;
     }
@@ -515,12 +563,24 @@ class AudioProcessor {
     } catch (error) {
       console.error("Failed to start recording:", error);
       this.speechRecognition.stop();
+      releaseMicrophone(audioStream);
       markCaptureStopped();
       return false;
     }
 
     this.isRecording = true;
+    this.loadPreviousTranscript();
     return true;
+  }
+
+  // New sessions add to the saved transcript instead of replacing it
+  loadPreviousTranscript() {
+    this.previousTranscript = null;
+    this.resultCount = 0;
+    this.clearedResultCount = 0;
+    chrome.storage.local.get("transcript", ({ transcript }) => {
+      this.previousTranscript = transcript || "";
+    });
   }
 
   startMediaRecorder() {
@@ -549,6 +609,7 @@ class AudioProcessor {
     if (this.mediaRecorder.state !== "inactive") {
       this.mediaRecorder.stop();
     }
+    releaseMicrophone(this.audioStream);
   }
 
   processTranscript(transcript) {
@@ -565,7 +626,15 @@ class AudioProcessor {
   }
 
   displayTranscript(transcript) {
-    // Save to storage so it persists
-    chrome.storage.local.set({ transcript });
+    // Every result repeats the whole session, so skipping one loses nothing
+    if (!transcript || this.previousTranscript === null) {
+      return;
+    }
+    // Save to storage so it persists, with each session on its own line
+    chrome.storage.local.set({
+      transcript: this.previousTranscript
+        ? `${this.previousTranscript}\n${transcript}`
+        : transcript,
+    });
   }
 }
